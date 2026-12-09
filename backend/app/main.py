@@ -28,6 +28,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.auth.repository import AuthRepository
 from app.auth.router import router as auth_router
 from app.auth.dependencies import Permission, require_permission
+from app.auth.csrf import (
+    parse_trusted_origins,
+    require_csrf_token,
+    validate_request_origin,
+)
 from app.auth.models import Principal
 from app.auth.service import AuthService
 from app.auth.sqlite_repository import SQLiteAuthRepository
@@ -73,6 +78,7 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024  # 10 MB
 _DATASET_ANALYSIS_SEMAPHORE = threading.BoundedSemaphore(1)
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 def _resolve_auth_cookie_secure() -> bool:
@@ -94,6 +100,23 @@ def _resolve_auth_cookie_secure() -> bool:
             "VIGIA_ENV=development."
         )
     return False
+
+
+def _resolve_csrf_secret() -> bytes:
+    """Load the configured CSRF HMAC key without creating a fallback."""
+    configured_value = os.environ.get("VIGIA_CSRF_SECRET")
+    if configured_value is None or not configured_value.strip():
+        raise ValueError("VIGIA_CSRF_SECRET must be configured.")
+
+    secret = configured_value.encode("utf-8")
+    if len(secret) < 32:
+        raise ValueError(
+            "VIGIA_CSRF_SECRET must contain at least 32 bytes when encoded "
+            "as UTF-8."
+        )
+    return secret
+
+
 
 
 def _process_dataset_analysis(
@@ -131,6 +154,10 @@ def create_app(
 ) -> FastAPI:
     """Create the API and wire its application services."""
     auth_cookie_secure = _resolve_auth_cookie_secure()
+    csrf_secret = _resolve_csrf_secret()
+    trusted_origins = parse_trusted_origins(
+        os.environ.get("VIGIA_TRUSTED_ORIGINS")
+    )
     uses_default_business_repositories = (
         repository is None and incident_repository is None
     )
@@ -295,6 +322,24 @@ def create_app(
     app.state.auth_repository = auth_persistence_repository
     app.state.auth_service = AuthService(auth_persistence_repository)
     app.state.auth_cookie_secure = auth_cookie_secure
+    app.state.csrf_secret = csrf_secret
+    app.state.trusted_origins = trusted_origins
+
+    @app.middleware("http")
+    async def validate_mutation_origin(request: Request, call_next):
+        if (
+            request.method not in _SAFE_HTTP_METHODS
+            and not validate_request_origin(
+                request.headers,
+                request.app.state.trusted_origins,
+            )
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Request origin is not trusted."},
+            )
+        return await call_next(request)
+
     app.include_router(auth_router)
 
     @app.exception_handler(RequestValidationError)
@@ -494,6 +539,7 @@ def create_app(
             Principal,
             Depends(require_permission(Permission.INCIDENT_STATUS_CHANGE)),
         ],
+        _csrf: Annotated[None, Depends(require_csrf_token)],
     ):
         if not incident_id.strip():
             raise HTTPException(
@@ -547,6 +593,7 @@ def create_app(
             Principal,
             Depends(require_permission(Permission.DATASET_ANALYZE)),
         ],
+        _csrf: Annotated[None, Depends(require_csrf_token)],
     ):
         """Analyze a dataset; clients should reuse the key on communication retries."""
         semaphore_acquired = False
@@ -665,6 +712,7 @@ def create_app(
             Principal,
             Depends(require_permission(Permission.SCHEMA_APPROVE)),
         ],
+        _csrf: Annotated[None, Depends(require_csrf_token)],
     ):
         """Administrative operation; do not expose publicly before authentication."""
         try:

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -6,13 +7,17 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
+from app.auth.csrf import generate_csrf_token
 from app.auth.dependencies import SESSION_COOKIE_NAME
-from app.auth.models import UserRole
+from app.auth.models import Session, UserRole
 from app.auth.service import InvalidSessionError
 from app.auth.sqlite_repository import SQLiteAuthRepository
 from app.incidents.sqlite_repository import SQLiteIncidentRepository
 from app.main import create_app
 from app.schema_registry.sqlite_repository import SQLiteSchemaRegistryRepository
+
+
+_TRUSTED_ORIGIN = "https://testserver"
 
 
 @pytest.fixture
@@ -46,6 +51,7 @@ def _login(
 ):
     return client.post(
         "/auth/login",
+        headers={"Origin": _TRUSTED_ORIGIN},
         json={"login": login, "password": password},
     )
 
@@ -54,6 +60,15 @@ def _response_cookie(response, name: str):
     cookie = SimpleCookie()
     cookie.load(response.headers["set-cookie"])
     return cookie[name]
+
+
+def _csrf_headers(client: TestClient) -> dict[str, str]:
+    response = client.get("/auth/csrf")
+    assert response.status_code == 200
+    return {
+        "Origin": _TRUSTED_ORIGIN,
+        "X-CSRF-Token": response.json()["csrf_token"],
+    }
 
 
 def test_login_sets_secure_session_cookie_and_returns_no_secrets(auth_api):
@@ -107,6 +122,7 @@ def test_login_rejects_client_supplied_role(auth_api):
 
     response = client.post(
         "/auth/login",
+        headers={"Origin": _TRUSTED_ORIGIN},
         json={
             "login": "victor",
             "password": "correct-password",
@@ -140,6 +156,7 @@ def test_oversized_password_is_not_reflected_in_validation_error(auth_api):
 
     response = client.post(
         "/auth/login",
+        headers={"Origin": _TRUSTED_ORIGIN},
         json={"login": "victor", "password": password},
     )
 
@@ -166,7 +183,11 @@ def test_oversized_password_is_not_reflected_in_validation_error(auth_api):
 def test_login_validation_does_not_reflect_sensitive_input(auth_api, payload):
     _, client, _, _ = auth_api
 
-    response = client.post("/auth/login", json=payload)
+    response = client.post(
+        "/auth/login",
+        headers={"Origin": _TRUSTED_ORIGIN},
+        json=payload,
+    )
 
     assert response.status_code == 422
     response_json = response.json()
@@ -195,6 +216,71 @@ def test_me_requires_and_returns_a_valid_session(auth_api):
     }
 
 
+def test_csrf_endpoint_requires_a_session(auth_api):
+    _, client, _, _ = auth_api
+
+    response = client.get("/auth/csrf")
+
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "session_state",
+    ["invalid", "expired"],
+    ids=["invalid-session", "expired-session"],
+)
+def test_csrf_endpoint_rejects_invalid_or_expired_session(
+    auth_api,
+    session_state,
+):
+    app, client, user, _ = auth_api
+    session_token = f"{session_state}-session-token"
+
+    if session_state == "expired":
+        now = datetime.now(timezone.utc)
+        app.state.auth_repository.create_session(
+            Session(
+                token_hash=sha256(session_token.encode("utf-8")).hexdigest(),
+                user_id=user.user_id,
+                created_at=now - timedelta(hours=2),
+                expires_at=now - timedelta(hours=1),
+            )
+        )
+
+    response = client.get(
+        "/auth/csrf",
+        cookies={SESSION_COOKIE_NAME: session_token},
+    )
+
+    assert response.status_code == 401
+
+
+def test_csrf_endpoint_returns_session_bound_token_without_changing_cookies(
+    auth_api,
+):
+    app, client, _, _ = auth_api
+    authenticated_session = app.state.auth_service.authenticate(
+        "victor",
+        "correct-password",
+    )
+    session_token = authenticated_session.session_token
+    client.cookies.set(SESSION_COOKIE_NAME, session_token)
+
+    response = client.get("/auth/csrf")
+
+    assert response.status_code == 200
+    response_body = response.json()
+    assert set(response_body) == {"csrf_token"}
+    assert response_body["csrf_token"] == generate_csrf_token(
+        session_token,
+        app.state.csrf_secret,
+    )
+    assert response.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in response.headers
+    assert client.cookies.get(SESSION_COOKIE_NAME) == session_token
+    assert session_token not in response.text
+
+
 def test_logout_revokes_the_current_session_and_clears_cookie(auth_api):
     app, client, _, _ = auth_api
     login_response = _login(client)
@@ -202,7 +288,10 @@ def test_logout_revokes_the_current_session_and_clears_cookie(auth_api):
     session_token = client.cookies.get(SESSION_COOKIE_NAME)
     assert session_token
 
-    logout_response = client.post("/auth/logout")
+    logout_response = client.post(
+        "/auth/logout",
+        headers=_csrf_headers(client),
+    )
 
     assert logout_response.status_code == 204
     cleared_cookie = _response_cookie(logout_response, SESSION_COOKIE_NAME)
@@ -221,6 +310,7 @@ def test_logout_clears_cookie_when_revocation_raises(auth_api, monkeypatch):
     app, client, _, _ = auth_api
     login_response = _login(client)
     assert login_response.status_code == 200
+    csrf_headers = _csrf_headers(client)
 
     def fail_logout(session_token: str) -> bool:
         _ = session_token
@@ -228,7 +318,10 @@ def test_logout_clears_cookie_when_revocation_raises(auth_api, monkeypatch):
 
     monkeypatch.setattr(app.state.auth_service, "logout", fail_logout)
 
-    response = client.post("/auth/logout")
+    response = client.post(
+        "/auth/logout",
+        headers=csrf_headers,
+    )
 
     assert response.status_code == 500
     assert response.json() == {
@@ -244,6 +337,32 @@ def test_logout_clears_cookie_when_revocation_raises(auth_api, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "csrf_token",
+    [None, "invalid-csrf-token"],
+    ids=["missing-token", "invalid-token"],
+)
+def test_logout_with_valid_session_rejects_missing_or_invalid_csrf(
+    auth_api,
+    csrf_token,
+):
+    app, client, user, _ = auth_api
+    login_response = _login(client)
+    assert login_response.status_code == 200
+    session_token = client.cookies.get(SESSION_COOKIE_NAME)
+    assert session_token
+
+    headers = {"Origin": _TRUSTED_ORIGIN}
+    if csrf_token is not None:
+        headers["X-CSRF-Token"] = csrf_token
+
+    response = client.post("/auth/logout", headers=headers)
+
+    assert response.status_code == 403
+    principal = app.state.auth_service.validate_session(session_token)
+    assert principal.user_id == user.user_id
+
+
+@pytest.mark.parametrize(
     "cookie_value",
     [None, "invalid-session-token"],
     ids=["absent-cookie", "invalid-cookie"],
@@ -256,7 +375,11 @@ def test_logout_without_valid_cookie_is_idempotent(auth_api, cookie_value):
         else {SESSION_COOKIE_NAME: cookie_value}
     )
 
-    response = client.post("/auth/logout", cookies=cookies)
+    response = client.post(
+        "/auth/logout",
+        headers={"Origin": _TRUSTED_ORIGIN},
+        cookies=cookies,
+    )
 
     assert response.status_code == 204
     cleared_cookie = _response_cookie(response, SESSION_COOKIE_NAME)
@@ -370,6 +493,7 @@ def test_secure_cookie_can_be_disabled_only_for_explicit_development(
     with TestClient(development_app, base_url="http://testserver") as client:
         login_response = client.post(
             "/auth/login",
+            headers={"Origin": _TRUSTED_ORIGIN},
             json={
                 "login": development_user.login,
                 "password": "local-password",

@@ -30,6 +30,42 @@ from app.schema_registry.repository import SchemaRegistryRepository
 from app.schema_registry.sqlite_repository import SQLiteSchemaRegistryRepository
 
 
+_TRUSTED_ORIGIN = "https://testserver"
+
+
+def _with_trusted_origin(
+    headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    request_headers = {"Origin": _TRUSTED_ORIGIN}
+    if headers:
+        request_headers.update(headers)
+    return request_headers
+
+
+def _csrf_headers(
+    client: TestClient,
+    headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    csrf_response = client.get("/auth/csrf")
+    assert csrf_response.status_code == 200
+
+    request_headers = _with_trusted_origin(headers)
+    request_headers["X-CSRF-Token"] = csrf_response.json()["csrf_token"]
+    return request_headers
+
+
+async def _csrf_headers_async(
+    client: AsyncClient,
+    headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    csrf_response = await client.get("/auth/csrf")
+    assert csrf_response.status_code == 200
+
+    request_headers = _with_trusted_origin(headers)
+    request_headers["X-CSRF-Token"] = csrf_response.json()["csrf_token"]
+    return request_headers
+
+
 @pytest.fixture
 def api_client(tmp_path):
     database_path = tmp_path / "registry.sqlite3"
@@ -127,7 +163,10 @@ def upload_csv(
         "/datasets/analyze",
         data={"dataset_id": dataset_id},
         files={"file": (filename, content, "text/csv")},
-        headers={"Idempotency-Key": idempotency_key},
+        headers=_csrf_headers(
+            client,
+            {"Idempotency-Key": idempotency_key}
+        ),
     )
 
 
@@ -142,7 +181,10 @@ async def upload_csv_async(
         "/datasets/analyze",
         data={"dataset_id": dataset_id},
         files={"file": ("customers.csv", content, "text/csv")},
-        headers={"Idempotency-Key": idempotency_key},
+        headers=await _csrf_headers_async(
+            client,
+            {"Idempotency-Key": idempotency_key}
+        ),
     )
 
 
@@ -381,6 +423,7 @@ def test_analyze_requires_idempotency_key(api_client):
         "/datasets/analyze",
         data={"dataset_id": "customers"},
         files={"file": ("customers.csv", b"id\n1", "text/csv")},
+        headers=_csrf_headers(client),
     )
 
     assert response.status_code == 422
@@ -643,7 +686,10 @@ def test_analyze_rejects_missing_dataset_id(api_client):
     response = client.post(
         "/datasets/analyze",
         files={"file": ("customers.csv", b"id\n1", "text/csv")},
-        headers={"Idempotency-Key": "missing-dataset-id"},
+        headers=_csrf_headers(
+            client,
+            {"Idempotency-Key": "missing-dataset-id"}
+        ),
     )
 
     assert response.status_code == 422
@@ -907,7 +953,10 @@ async def test_cancelled_request_keeps_semaphore_until_worker_finishes(
                                 "text/csv",
                             )
                         },
-                        headers={"Idempotency-Key": "cancelled-analysis"},
+                        headers=await _csrf_headers_async(
+                            client,
+                            {"Idempotency-Key": "cancelled-analysis"}
+                        ),
                     )
             finally:
                 first_request_finished.set()
@@ -928,7 +977,10 @@ async def test_cancelled_request_keeps_semaphore_until_worker_finishes(
                             "text/csv",
                         )
                     },
-                    headers={"Idempotency-Key": "during-cancellation"},
+                    headers=await _csrf_headers_async(
+                        client,
+                        {"Idempotency-Key": "during-cancellation"}
+                    ),
                 )
 
                 assert second_response.status_code == 503
@@ -949,7 +1001,10 @@ async def test_cancelled_request_keeps_semaphore_until_worker_finishes(
                     "text/csv",
                 )
             },
-            headers={"Idempotency-Key": "after-cancellation"},
+            headers=await _csrf_headers_async(
+                client,
+                {"Idempotency-Key": "after-cancellation"}
+            ),
         )
 
     assert after_completion.status_code == 200
@@ -1059,6 +1114,7 @@ def test_schema_approval_creates_new_version_and_history(authorization_api):
 
     approval_response = client.put(
         "/datasets/customers/schema",
+        headers=_csrf_headers(client),
         json={
             "schema": {"id": "int64", "name": "object", "email": "object"},
             "expected_version": 1,
@@ -1103,10 +1159,12 @@ def test_stale_schema_approval_returns_conflict(api_client):
 
     first_approval = client.put(
         "/datasets/customers/schema",
+        headers=_csrf_headers(client),
         json={"schema": {"id": "int64", "name": "object"}, "expected_version": 1},
     )
     stale_approval = client.put(
         "/datasets/customers/schema",
+        headers=_csrf_headers(client),
         json={"schema": {"id": "object"}, "expected_version": 1},
     )
 
@@ -1119,6 +1177,7 @@ def test_schema_approval_for_unknown_dataset_returns_not_found(api_client):
 
     response = client.put(
         "/datasets/unknown/schema",
+        headers=_csrf_headers(client),
         json={"schema": {"id": "int64"}, "expected_version": 1},
     )
 
@@ -1150,6 +1209,7 @@ def test_schema_approval_rejects_invalid_request_body(api_client):
 
     response = client.put(
         "/datasets/customers/schema",
+        headers=_csrf_headers(client),
         json={"schema": {"id": 123}, "expected_version": 1},
     )
 
@@ -1171,6 +1231,7 @@ def test_schema_approval_rejects_client_supplied_identity(authorization_api):
 
     response = client.put(
         "/datasets/client-identity/schema",
+        headers=_csrf_headers(client),
         json={
             "schema": {"id": "int64", "name": "object"},
             "expected_version": initial.version,
@@ -1397,6 +1458,7 @@ def test_patch_incident_status_updates_revision_and_records_audit_fields(
     reason = "  Reviewed by the on-call operator.  "
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": "ACKNOWLEDGED",
             "expected_revision": incident.revision,
@@ -1434,6 +1496,7 @@ def test_patch_incident_status_rejects_client_supplied_identity(
 
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": "ACKNOWLEDGED",
             "expected_revision": incident.revision,
@@ -1474,6 +1537,7 @@ def test_patch_repeating_current_status_is_successful_no_op(
 
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": IncidentStatus.ACKNOWLEDGED.value,
             "expected_revision": incident.revision,
@@ -1504,6 +1568,7 @@ def test_patch_invalid_status_transition_returns_conflict_without_changes(
 
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": IncidentStatus.OPEN.value,
             "expected_revision": incident.revision,
@@ -1521,6 +1586,7 @@ def test_patch_missing_incident_returns_404(api_client):
 
     response = client.patch(
         "/incidents/missing-incident/status",
+        headers=_csrf_headers(client),
         json={
             "status": IncidentStatus.ACKNOWLEDGED.value,
             "expected_revision": 1,
@@ -1542,6 +1608,7 @@ def test_patch_stale_revision_returns_conflict_with_revision_details(
 
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": IncidentStatus.ACKNOWLEDGED.value,
             "expected_revision": incident.revision + 1,
@@ -1630,6 +1697,7 @@ def test_patch_rejects_invalid_request_bodies(api_client, body):
 
     response = client.patch(
         "/incidents/any-incident/status",
+        headers=_csrf_headers(client),
         json=body,
     )
 
@@ -1669,6 +1737,9 @@ def make_authorized_request(
     headers=None,
     params=None,
 ):
+    if method.upper() not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
+        headers = _with_trusted_origin(headers)
+
     return client.request(
         method,
         path,
@@ -1802,10 +1873,14 @@ def test_viewer_cannot_mutate_without_creating_any_resource(
                 "text/csv",
             ),
         },
-        headers={"Idempotency-Key": "viewer-denied-analysis"},
+        headers=_csrf_headers(
+            client,
+            {"Idempotency-Key": "viewer-denied-analysis"}
+        ),
     )
     approve_response = client.put(
         "/datasets/customers/schema",
+        headers=_csrf_headers(client),
         json={
             "schema": {"id": "int64", "name": "str"},
             "expected_version": 1,
@@ -1813,6 +1888,7 @@ def test_viewer_cannot_mutate_without_creating_any_resource(
     )
     status_response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": "ACKNOWLEDGED",
             "expected_revision": 1,
@@ -1900,9 +1976,10 @@ def test_mutating_operation_role_permission_matrix(
                     "text/csv",
                 ),
             },
-            headers={
-                "Idempotency-Key": f"{role.value}-{operation}",
-            },
+            headers=_csrf_headers(
+                client,
+                {"Idempotency-Key": f"{role.value}-{operation}"}
+            ),
         )
         assert response.status_code == expected_status
         assert (
@@ -1919,6 +1996,7 @@ def test_mutating_operation_role_permission_matrix(
         )[0]
         response = client.put(
             f"/datasets/{role.value}-schema/schema",
+            headers=_csrf_headers(client),
             json={
                 "schema": {"id": "int64", "name": "str"},
                 "expected_version": baseline.version,
@@ -1938,6 +2016,7 @@ def test_mutating_operation_role_permission_matrix(
     store_api_incident(incident_repository, incident)
     response = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         json={
             "status": "ACKNOWLEDGED",
             "expected_revision": 1,
@@ -1972,6 +2051,7 @@ def test_client_supplied_role_permission_and_identity_do_not_elevate(
     store_api_incident(incident_repository, incident)
     query_spoof = client.patch(
         f"/incidents/{incident.incident_id}/status",
+        headers=_csrf_headers(client),
         params={
             "role": "admin",
             "permission": "incident:status:change",
@@ -1992,18 +2072,22 @@ def test_client_supplied_role_permission_and_identity_do_not_elevate(
                 "text/csv",
             ),
         },
-        headers={
-            "Idempotency-Key": "role-spoof",
-            "role": "admin",
-            "permission": "schema:approve",
-            "X-User-Id": "00000000-0000-0000-0000-000000000001",
-        },
+        headers=_csrf_headers(
+            client,
+            {
+                "Idempotency-Key": "role-spoof",
+                "role": "admin",
+                "permission": "schema:approve",
+                "X-User-Id": "00000000-0000-0000-0000-000000000001",
+            }
+        ),
     )
 
     body_incident = make_api_incident("body-role-spoof")
     store_api_incident(incident_repository, body_incident)
     body_spoof = client.patch(
         f"/incidents/{body_incident.incident_id}/status",
+        headers=_csrf_headers(client),
         params={"role": "admin"},
         json={
             "status": "ACKNOWLEDGED",
